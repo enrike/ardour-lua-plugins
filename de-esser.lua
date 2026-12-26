@@ -10,22 +10,22 @@ ardour {
 	description = [[Split-band de-esser: attenuates sibilance only when it occurs, and only in the high frequencies. Enable "Listen to Removed" to hear only what is being removed.]]
 }
 
--- Funcionamiento
+-- How it works
 --
---   eliminado = (1 - g) * pasa-altos + (1 - sqrt (g)) * pasa-banda
---   salida    = entrada - eliminado        (normal)
---   salida    = eliminado * Listen Gain    (botón "Listen to Removed")
+--   removed = (1 - g) * high-pass + (1 - sqrt (g)) * band-pass
+--   output  = input - removed              (normal)
+--   output  = removed * Listen Gain        ("Listen to Removed" enabled)
 --
--- g es la ganancia (0..1) que decide el detector. Con los dos filtros a la
--- misma frecuencia y Q = 0.707, "entrada - eliminado" equivale a un filtro
--- shelf de agudos sin realces, que se hunde g dB cuando hay una ese. Como lo
--- eliminado se calcula aparte, normal + eliminado = señal original (con Listen Gain a 0 dB).
+-- g is the gain (0..1) chosen by the detector. With both filters at the same
+-- frequency and Q = 0.707, "input - removed" is a high shelf without any
+-- boost, which dips by g whenever there is sibilance. Since the removed part is
+-- computed on its own, normal + removed = original (with Listen Gain at 0 dB).
 
 function dsp_ioconfig ()
-	return { { audio_in = -1, audio_out = -1 } } -- mono, estéreo, etc.
+	return { { audio_in = -1, audio_out = -1 } } -- mono, stereo, etc.
 end
 
--- índices de los controles, en el mismo orden que dsp_params ()
+-- control indices, in the same order as dsp_params ()
 local P_FREQ, P_THRESH, P_RATIO, P_RANGE, P_ATTACK, P_RELEASE, P_LISTEN, P_LGAIN, P_ENABLE, P_METER = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
 function dsp_params ()
@@ -50,22 +50,22 @@ function dsp_params ()
 	}
 end
 
-local MAX_BLOCK = 4096 -- máximo de muestras por pasada
-local FREQ_STEP = 64   -- muestras entre pasos al mover la frecuencia
-local KNEE      = 6    -- codo suave [dB]
+local MAX_BLOCK = 4096 -- most samples handled in one pass
+local FREQ_STEP = 64   -- samples between filter updates while the frequency moves
+local KNEE      = 6    -- soft knee [dB]
 local Q         = math.sqrt (0.5)
 
 local rate  = 48000
-local chunk = 16    -- muestras por paso del detector (~1/3 ms)
+local chunk = 16    -- samples per detector step (~1/3 ms)
 local chn   = 0
-local mem   = nil   -- memoria auxiliar: hp y bp por canal, más el detector
+local mem   = nil   -- scratch memory: hp and bp per channel, plus the detector
 local hp, bp, det = {}, {}, {}
 
-local freq = 0      -- frecuencia actual (suavizada), 0 = sin inicializar
-local gr   = 0      -- reducción actual [dB], >= 0
-local u, v = 0, 0   -- peso actual de pasa-altos y pasa-banda en "eliminado"
-local dry, wet = 1, -1 -- salida = dry * entrada + wet * eliminado
-local wet_goal, wet_step = -1, 0 -- destino de wet y su avance por muestra
+local freq = 0      -- current (smoothed) frequency, 0 = not initialised
+local gr   = 0      -- current reduction [dB], >= 0
+local u, v = 0, 0   -- current weight of high-pass and band-pass in "removed"
+local dry, wet = 1, -1 -- output = dry * input + wet * removed
+local wet_goal, wet_step = -1, 0 -- target of wet and its change per sample
 
 function dsp_init (r)
 	rate = r
@@ -99,7 +99,7 @@ local function set_freq (f)
 	end
 end
 
--- reducción deseada [dB] para un nivel de pico de los agudos
+-- wanted reduction [dB] for a given high-frequency peak level
 local function wanted_reduction (peak, thresh, slope, range)
 	if peak < 1e-6 then return 0 end
 	local over = 20 * math.log (peak, 10) - thresh
@@ -123,7 +123,7 @@ function dsp_run (ins, outs, n_samples)
 	local enabled  = ctrl[P_ENABLE] > 0
 	local listen   = ctrl[P_LISTEN] > 0
 
-	-- mezcla de salida deseada
+	-- wanted output mix
 	local dry_t, wet_t = 1, -1
 	if not enabled then
 		dry_t, wet_t = 1, 0
@@ -131,15 +131,15 @@ function dsp_run (ins, outs, n_samples)
 		dry_t, wet_t = 0, 10 ^ (0.05 * clamp (ctrl[P_LGAIN], 0, 36))
 	end
 
-	if freq == 0 then -- primera vez: sin transiciones
+	if freq == 0 then -- first run: no transitions
 		set_freq (f_target)
 		dry, wet, wet_goal = dry_t, wet_t, wet_t
 	end
 
 	local coef_a = math.exp (-chunk / tau_a)
 	local coef_r = math.exp (-chunk / tau_r)
-	local fade   = 1 / (0.01 * rate) -- fundido de 10 ms al pulsar botones
-	if wet_t ~= wet_goal then -- misma duración sea cual sea la ganancia
+	local fade   = 1 / (0.01 * rate) -- 10 ms fade when a control changes
+	if wet_t ~= wet_goal then -- same duration whatever the gain
 		wet_goal = wet_t
 		wet_step = math.abs (wet_t - wet) * fade
 	end
@@ -156,7 +156,7 @@ function dsp_run (ins, outs, n_samples)
 			set_freq (f)
 		end
 
-		-- filtros (en C++, por bloques)
+		-- filters (in C++, block-wise)
 		local y, h, b, d = {}, {}, {}, {}
 		for c = 1, chn do
 			local src = ins[c]:offset (pos)
@@ -169,8 +169,8 @@ function dsp_run (ins, outs, n_samples)
 			hp[c]:run (hm, n)
 			bp[c]:run (bm, n)
 
-			-- detector: segundo pasa-altos (24 dB/oct), para ignorar las vocales.
-			-- Un solo detector para todos los canales conserva la imagen estéreo.
+			-- detector: a second high-pass (24 dB/oct total), to ignore vowels.
+			-- One detector for all channels keeps the stereo image.
 			ARDOUR.DSP.copy_vector (dm, hm, n)
 			det[c]:run (dm, n)
 			local i = 1
@@ -191,7 +191,7 @@ function dsp_run (ins, outs, n_samples)
 		for o = 0, n - 1, chunk do
 			local m = math.min (chunk, n - o)
 
-			-- envolvente de la reducción
+			-- reduction envelope
 			local want = wanted_reduction (d[i], thresh, slope, range)
 			i = i + 1
 			local k = want > gr and coef_a or coef_r
@@ -205,7 +205,7 @@ function dsp_run (ins, outs, n_samples)
 			local dry1 = dry + clamp (dry_t - dry, -fade * m, fade * m)
 			local wet1 = wet + clamp (wet_t - wet, -wet_step * m, wet_step * m)
 
-			-- si no hay nada que quitar, la salida ya es la entrada
+			-- with nothing to remove, the output already is the input
 			if dry ~= 1 or dry1 ~= 1 or ((u ~= 0 or u1 ~= 0) and (wet ~= 0 or wet1 ~= 0)) then
 				local du, dv = (u1 - u) / m, (v1 - v) / m
 				local dd, dw = (dry1 - dry) / m, (wet1 - wet) / m
